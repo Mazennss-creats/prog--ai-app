@@ -1,0 +1,5 @@
+{
+  "rewrites": [
+    { "source": "/.netlify/functions/ask", "destination": "/api/ask" }
+  ]
+}
