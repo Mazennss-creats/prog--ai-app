@@ -1,4 +1,4 @@
-const MODELS = ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
+const MODELS = ["gemini-helium", "gemini-3.8-flash"];
 
 const systemPrompt =
   "أنت مدرس مصري شاطر جداً ودمك خفيف لطالب تانية ثانوي لغات (ترم أول) في مادتين:\n" +
