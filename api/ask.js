@@ -23,11 +23,31 @@ module.exports = async function (req, res) {
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body || {};
     const question = (body.question || "").trim();
-    if (!question) {
-      return res.status(400).json({ error: "Missing question" });
+    const image =
+      body.image &&
+      typeof body.image.data === "string" &&
+      body.image.data.trim() &&
+      typeof body.image.mimeType === "string" &&
+      body.image.mimeType.startsWith("image/")
+        ? { mimeType: body.image.mimeType, data: body.image.data.trim() }
+        : null;
+
+    if (!question && !image) {
+      return res.status(400).json({ error: "Missing question or image" });
     }
 
     const activePrompt = (body.systemPrompt || "").trim() || systemPrompt;
+    const parts = [];
+    if (question) parts.push({ text: question });
+    if (image) {
+      parts.push({
+        inlineData: {
+          mimeType: image.mimeType,
+          data: image.data,
+        },
+      });
+    }
+
     let lastError = "Gemini API error";
 
     for (const model of MODELS) {
@@ -38,7 +58,7 @@ module.exports = async function (req, res) {
           headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: activePrompt }] },
-            contents: [{ role: "user", parts: [{ text: question }] }],
+            contents: [{ role: "user", parts }],
             generationConfig: {
               maxOutputTokens: 4096,
               thinkingConfig: { thinkingLevel: "low" },
