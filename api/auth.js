@@ -8,13 +8,18 @@ function supaHeaders(extra = {}) {
   const h = {
     apikey: key,
     "Content-Type": "application/json",
+    "User-Agent": "tanya-thanawy-api/1.0",
     ...extra
   };
-  // New sb_secret_* keys work with apikey header; legacy JWT service_role keys also use Bearer
   if (!key.startsWith("sb_secret_")) {
     h.Authorization = `Bearer ${key}`;
   }
   return h;
+}
+
+function errDetail(resp) {
+  const d = resp?.data?.message || resp?.data?.hint || (typeof resp?.data === "string" ? resp.data.slice(0, 120) : "");
+  return `HTTP ${resp?.status}${d ? ": " + d : ""}`;
 }
 
 async function sb(path, options = {}) {
@@ -97,7 +102,7 @@ export default async function handler(req, res) {
         return res.status(409).json({ error: "اسم المستخدم ده موجود قبل كده، جرّب اسم تاني." });
       }
       if (!existing.ok) {
-        return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (HTTP ${existing.status}).` });
+        return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (${errDetail(existing)}).` });
       }
 
       const now = new Date().toISOString();
@@ -113,7 +118,7 @@ export default async function handler(req, res) {
         })
       });
       if (!ins.ok || !Array.isArray(ins.data) || !ins.data[0]) {
-        return res.status(502).json({ error: `تعذر إنشاء الحساب (HTTP ${ins.status}). تأكد من Redeploy وإعدادات Supabase.` });
+        return res.status(502).json({ error: `تعذر إنشاء الحساب (${errDetail(ins)}).` });
       }
 
       const user = ins.data[0];
@@ -123,7 +128,7 @@ export default async function handler(req, res) {
         body: JSON.stringify({ token, user_id: user.id })
       });
       if (!ses.ok) {
-        return res.status(502).json({ error: `تم إنشاء الحساب لكن فشل فتح الجلسة (HTTP ${ses.status}).` });
+        return res.status(502).json({ error: `تم إنشاء الحساب لكن فشل فتح الجلسة (${errDetail(ses)}).` });
       }
 
       return res.status(200).json({
@@ -138,7 +143,7 @@ export default async function handler(req, res) {
       const username = String(body.username || "").trim();
       const password = String(body.password || "");
       const u = await sb(`study_users?username=eq.${encodeURIComponent(username)}&select=id,username,password_hash,progress,updated_at`);
-      if (!u.ok) return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (HTTP ${u.status}).` });
+      if (!u.ok) return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (${errDetail(u)}).` });
       const user = Array.isArray(u.data) ? u.data[0] : null;
       if (!user || !verifyPassword(password, user.password_hash)) {
         return res.status(401).json({ error: "اسم المستخدم أو كلمة السر غلط." });
@@ -176,7 +181,7 @@ export default async function handler(req, res) {
         headers: { Prefer: "return=representation" },
         body: JSON.stringify({ progress, updated_at: now })
       });
-      if (!upd.ok) return res.status(502).json({ error: `فشل حفظ التقدم (HTTP ${upd.status}).` });
+      if (!upd.ok) return res.status(502).json({ error: `فشل حفظ التقدم (${errDetail(upd)}).` });
       return res.status(200).json({ ok: true, updated_at: now });
     }
 
@@ -195,14 +200,14 @@ export default async function handler(req, res) {
         method: "PATCH",
         body: JSON.stringify({ password_hash: hashPassword(newPassword), updated_at: new Date().toISOString() })
       });
-      if (!upd.ok) return res.status(502).json({ error: `فشل التحديث (HTTP ${upd.status}).` });
+      if (!upd.ok) return res.status(502).json({ error: `فشل التحديث (${errDetail(upd)}).` });
       return res.status(200).json({ ok: true });
     }
 
     if (action === "leaderboard") {
       const rows = await sb("study_users?select=username,progress&limit=100");
       if (!rows.ok || !Array.isArray(rows.data)) {
-        return res.status(502).json({ error: `تعذر تحميل المتصدرين (HTTP ${rows.status}).` });
+        return res.status(502).json({ error: `تعذر تحميل المتصدرين (${errDetail(rows)}).` });
       }
       const leaders = rows.data
         .map((r) => ({ username: r.username, score: calcScore(r.progress) }))
@@ -220,7 +225,7 @@ export default async function handler(req, res) {
         method: "POST",
         body: JSON.stringify({ reporter, page, details })
       });
-      if (!ins.ok) return res.status(502).json({ error: `تعذر إرسال البلاغ (HTTP ${ins.status}).` });
+      if (!ins.ok) return res.status(502).json({ error: `تعذر إرسال البلاغ (${errDetail(ins)}).` });
       return res.status(200).json({ ok: true });
     }
 
