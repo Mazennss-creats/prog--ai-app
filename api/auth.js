@@ -1,164 +1,238 @@
-// api/auth.js — Vercel Serverless Function
-import crypto from "crypto";
+import crypto from "node:crypto";
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "").replace(/\/rest\/v1$/, "");
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || "";
+const SUPA_URL = () => (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "").replace(/\/rest\/v1$/i, "");
+const SUPA_KEY = () => (process.env.SUPABASE_SERVICE_KEY || "").trim();
 
-function sbHeaders(extra = {}) {
+function supaHeaders(extra = {}) {
+  const key = SUPA_KEY();
   const h = {
+    apikey: key,
     "Content-Type": "application/json",
-    apikey: SUPABASE_KEY,
-    ...extra,
+    ...extra
   };
-  if (SUPABASE_KEY.startsWith("eyJ")) {
-    h.Authorization = `Bearer ${SUPABASE_KEY}`;
+  // New sb_secret_* keys work with apikey header; legacy JWT service_role keys also use Bearer
+  if (!key.startsWith("sb_secret_")) {
+    h.Authorization = `Bearer ${key}`;
   }
   return h;
 }
 
-async function sbFetch(path, opts = {}) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    ...opts,
-    headers: sbHeaders(opts.headers),
+async function sb(path, options = {}) {
+  const base = SUPA_URL();
+  const key = SUPA_KEY();
+  if (!base || !key) {
+    return { ok: false, status: 500, data: { message: "Missing SUPABASE_URL or SUPABASE_SERVICE_KEY" } };
+  }
+  const resp = await fetch(`${base}/rest/v1/${path}`, {
+    ...options,
+    headers: supaHeaders(options.headers || {})
   });
-  const text = await res.text();
+  const text = await resp.text();
   let data = null;
-  try { data = text ? JSON.parse(text) : null; } catch {}
-  return { ok: res.ok, status: res.status, data };
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  return { ok: resp.ok, status: resp.status, data };
 }
 
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
-  return `${salt}:${hash}`;
+function hashPassword(password, saltHex) {
+  const salt = saltHex || crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(String(password), salt, 64).toString("hex");
+  return `${salt}:${derived}`;
 }
 
 function verifyPassword(password, stored) {
-  const [salt, key] = String(stored || "").split(":");
-  if (!salt || !key) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const keyBuf = Buffer.from(key, "hex");
-  return derived.length === keyBuf.length && crypto.timingSafeEqual(derived, keyBuf);
+  if (!stored || !stored.includes(":")) return false;
+  const [salt, keyHex] = stored.split(":");
+  const derived = crypto.scryptSync(String(password), salt, 64);
+  const storedBuf = Buffer.from(keyHex, "hex");
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
 }
 
-function makeToken() {
-  return crypto.randomBytes(32).toString("hex");
+function calcScore(progress) {
+  if (!progress || typeof progress !== "object") return 0;
+  let score = 0;
+  try {
+    const p = progress.prog && typeof progress.prog === "object" ? progress.prog : {};
+    const e = progress.eng && typeof progress.eng === "object" ? progress.eng : {};
+    score += Object.keys(p.completedLessons || p.doneLessons || {}).length * 10;
+    score += Object.keys(p.mcqCorrect || p.solved || {}).length * 2;
+    if (Array.isArray(p.completed)) score += p.completed.length * 10;
+    if (Array.isArray(e.vocabDone)) score += e.vocabDone.length;
+    if (e.derivSolved && typeof e.derivSolved === "object") score += Object.keys(e.derivSolved).length * 2;
+    if (e.quizStats && typeof e.quizStats.correct === "number") score += e.quizStats.correct * 2;
+    score += Number(p.xp || 0) + Number(e.xp || 0);
+  } catch {}
+  return Math.max(0, Math.round(score));
 }
 
-function cleanUsername(u) {
-  return String(u || "").trim().toLowerCase().replace(/[^a-z0-9._-\u0600-\u06FF]/g, "");
+async function getSessionUser(token) {
+  if (!token) return null;
+  const s = await sb(`study_sessions?token=eq.${encodeURIComponent(token)}&select=user_id`);
+  if (!s.ok || !Array.isArray(s.data) || !s.data[0]) return null;
+  const uid = s.data[0].user_id;
+  const u = await sb(`study_users?id=eq.${encodeURIComponent(uid)}&select=id,username,password_hash,progress,updated_at`);
+  if (!u.ok || !Array.isArray(u.data) || !u.data[0]) return null;
+  return u.data[0];
 }
 
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
-  if (!SUPABASE_URL || !SUPABASE_KEY) return res.status(500).json({ error: "إعدادات قاعدة البيانات ناقصة." });
+
+  let body = req.body;
+  if (typeof body === "string") {
+    try { body = JSON.parse(body); } catch { body = {}; }
+  }
+  body = body || {};
+  const action = String(body.action || "").trim();
 
   try {
-    const body = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
-    const action = String(body.action || "");
-
     if (action === "register") {
-      const username = cleanUsername(body.username);
+      const username = String(body.username || "").trim().slice(0, 32);
       const password = String(body.password || "");
-      const phone = String(body.phone || "").trim().slice(0, 20);
+      if (username.length < 2) return res.status(400).json({ error: "اكتب اسم مستخدم (حرفين أو أكتر)." });
+      if (password.length < 5) return res.status(400).json({ error: "كلمة السر لازم تكون 5 حروف أو أكتر." });
+
+      const existing = await sb(`study_users?username=eq.${encodeURIComponent(username)}&select=id`);
+      if (existing.ok && Array.isArray(existing.data) && existing.data.length > 0) {
+        return res.status(409).json({ error: "اسم المستخدم ده موجود قبل كده، جرّب اسم تاني." });
+      }
+      if (!existing.ok) {
+        return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (HTTP ${existing.status}).` });
+      }
+
+      const now = new Date().toISOString();
       const progress = body.progress && typeof body.progress === "object" ? body.progress : {};
-
-      if (username.length < 3 || username.length > 30) {
-        return res.status(400).json({ error: "اسم المستخدم لازم يكون من 3 لـ 30 حرف." });
-      }
-      if (password.length < 5) {
-        return res.status(400).json({ error: "كلمة السر لازم تكون 5 حروف أو أكتر." });
-      }
-
-      const exists = await sbFetch(`study_users?username=eq.${encodeURIComponent(username)}&select=id`);
-      if (Array.isArray(exists.data) && exists.data.length > 0) {
-        return res.status(409).json({ error: "اسم المستخدم ده موجود قبل كده، اختار غيره." });
-      }
-
-      const ins = await sbFetch("study_users", {
+      const ins = await sb("study_users", {
         method: "POST",
         headers: { Prefer: "return=representation" },
         body: JSON.stringify({
           username,
-          phone,
           password_hash: hashPassword(password),
           progress,
-        }),
+          updated_at: now
+        })
       });
       if (!ins.ok || !Array.isArray(ins.data) || !ins.data[0]) {
-        return res.status(500).json({ error: "تعذر إنشاء الحساب، جرّب تاني." });
+        return res.status(502).json({ error: `تعذر إنشاء الحساب (HTTP ${ins.status}). تأكد من Redeploy وإعدادات Supabase.` });
       }
 
       const user = ins.data[0];
-      const token = makeToken();
-      await sbFetch("study_sessions", {
+      const token = crypto.randomBytes(32).toString("hex");
+      const ses = await sb("study_sessions", {
         method: "POST",
-        body: JSON.stringify({ token, user_id: user.id }),
+        body: JSON.stringify({ token, user_id: user.id })
       });
+      if (!ses.ok) {
+        return res.status(502).json({ error: `تم إنشاء الحساب لكن فشل فتح الجلسة (HTTP ${ses.status}).` });
+      }
 
       return res.status(200).json({
         token,
-        user: { username: user.username, phone: user.phone || "" },
+        user: { username: user.username },
         progress: user.progress || {},
+        updated_at: user.updated_at || now
       });
     }
 
     if (action === "login") {
-      const username = cleanUsername(body.username);
+      const username = String(body.username || "").trim();
       const password = String(body.password || "");
-      const found = await sbFetch(`study_users?username=eq.${encodeURIComponent(username)}&select=id,username,phone,password_hash,progress`);
-      const user = Array.isArray(found.data) ? found.data[0] : null;
+      const u = await sb(`study_users?username=eq.${encodeURIComponent(username)}&select=id,username,password_hash,progress,updated_at`);
+      if (!u.ok) return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (HTTP ${u.status}).` });
+      const user = Array.isArray(u.data) ? u.data[0] : null;
       if (!user || !verifyPassword(password, user.password_hash)) {
         return res.status(401).json({ error: "اسم المستخدم أو كلمة السر غلط." });
       }
-
-      const token = makeToken();
-      await sbFetch("study_sessions", {
+      const token = crypto.randomBytes(32).toString("hex");
+      await sb("study_sessions", {
         method: "POST",
-        body: JSON.stringify({ token, user_id: user.id }),
+        body: JSON.stringify({ token, user_id: user.id })
       });
-
       return res.status(200).json({
         token,
-        user: { username: user.username, phone: user.phone || "" },
+        user: { username: user.username },
         progress: user.progress || {},
+        updated_at: user.updated_at || null
       });
-    }
-
-    const token = String(body.token || "").trim();
-    if (!token) return res.status(401).json({ error: "جلسة غير صالحة." });
-
-    const sess = await sbFetch(`study_sessions?token=eq.${encodeURIComponent(token)}&select=user_id`);
-    const row = Array.isArray(sess.data) ? sess.data[0] : null;
-    if (!row) return res.status(401).json({ error: "جلسة منتهية." });
-
-    if (action === "logout") {
-      await sbFetch(`study_sessions?token=eq.${encodeURIComponent(token)}`, { method: "DELETE" });
-      return res.status(200).json({ ok: true });
     }
 
     if (action === "me") {
-      const found = await sbFetch(`study_users?id=eq.${encodeURIComponent(row.user_id)}&select=username,phone,progress`);
-      const user = Array.isArray(found.data) ? found.data[0] : null;
-      if (!user) return res.status(401).json({ error: "جلسة منتهية." });
+      const user = await getSessionUser(body.token);
+      if (!user) return res.status(401).json({ error: "الجلسة انتهت، سجّل دخول تاني." });
       return res.status(200).json({
-        user: { username: user.username, phone: user.phone || "" },
+        user: { username: user.username },
         progress: user.progress || {},
+        updated_at: user.updated_at || null
       });
     }
 
     if (action === "sync") {
+      const user = await getSessionUser(body.token);
+      if (!user) return res.status(401).json({ error: "الجلسة انتهت." });
       const progress = body.progress && typeof body.progress === "object" ? body.progress : {};
-      const upd = await sbFetch(`study_users?id=eq.${encodeURIComponent(row.user_id)}`, {
+      const now = new Date().toISOString();
+      const upd = await sb(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ progress, updated_at: new Date().toISOString() }),
+        headers: { Prefer: "return=representation" },
+        body: JSON.stringify({ progress, updated_at: now })
       });
-      if (!upd.ok) return res.status(500).json({ error: "تعذر حفظ التقدم." });
+      if (!upd.ok) return res.status(502).json({ error: `فشل حفظ التقدم (HTTP ${upd.status}).` });
+      return res.status(200).json({ ok: true, updated_at: now });
+    }
+
+    if (action === "change_password") {
+      const user = await getSessionUser(body.token);
+      if (!user) return res.status(401).json({ error: "الجلسة انتهت، سجّل دخول تاني." });
+      const oldPassword = String(body.oldPassword || "");
+      const newPassword = String(body.newPassword || "");
+      if (!verifyPassword(oldPassword, user.password_hash)) {
+        return res.status(400).json({ error: "كلمة السر الحالية غلط." });
+      }
+      if (newPassword.length < 5) {
+        return res.status(400).json({ error: "كلمة السر الجديدة لازم تكون 5 حروف أو أكتر." });
+      }
+      const upd = await sb(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ password_hash: hashPassword(newPassword), updated_at: new Date().toISOString() })
+      });
+      if (!upd.ok) return res.status(502).json({ error: `فشل التحديث (HTTP ${upd.status}).` });
       return res.status(200).json({ ok: true });
     }
 
-    return res.status(400).json({ error: "طلب غير معروف." });
+    if (action === "leaderboard") {
+      const rows = await sb("study_users?select=username,progress&limit=100");
+      if (!rows.ok || !Array.isArray(rows.data)) {
+        return res.status(502).json({ error: `تعذر تحميل المتصدرين (HTTP ${rows.status}).` });
+      }
+      const leaders = rows.data
+        .map((r) => ({ username: r.username, score: calcScore(r.progress) }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 10);
+      return res.status(200).json({ leaders });
+    }
+
+    if (action === "report_bug") {
+      const reporter = String(body.reporter || "Guest").trim().slice(0, 60);
+      const page = String(body.page || "").trim().slice(0, 120);
+      const details = String(body.details || "").trim().slice(0, 1500);
+      if (details.length < 3) return res.status(400).json({ error: "اكتب تفاصيل المشكلة." });
+      const ins = await sb("bug_reports", {
+        method: "POST",
+        body: JSON.stringify({ reporter, page, details })
+      });
+      if (!ins.ok) return res.status(502).json({ error: `تعذر إرسال البلاغ (HTTP ${ins.status}).` });
+      return res.status(200).json({ ok: true });
+    }
+
+    if (action === "logout") {
+      if (body.token) {
+        await sb(`study_sessions?token=eq.${encodeURIComponent(body.token)}`, { method: "DELETE" });
+      }
+      return res.status(200).json({ ok: true });
+    }
+
+    return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
-    return res.status(500).json({ error: "حصل خطأ في السيرفر، جرّب تاني." });
+    return res.status(500).json({ error: err?.message || "Server error" });
   }
 }
