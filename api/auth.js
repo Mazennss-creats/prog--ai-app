@@ -210,8 +210,13 @@ export default async function handler(req, res) {
         return res.status(502).json({ error: `تعذر تحميل المتصدرين (${errDetail(rows)}).` });
       }
       const leaders = rows.data
-        .map((r) => ({ username: r.username, score: calcScore(r.progress) }))
-        .sort((a, b) => b.score - a.score)
+        .map((r) => {
+          const p = r.progress && r.progress.prog ? r.progress.prog : {};
+          const e = r.progress && r.progress.eng ? r.progress.eng : {};
+          const streak = Math.max(Number(p.streak || 0), Number(e.streak || 0));
+          return { username: r.username, streak, score: calcScore(r.progress) };
+        })
+        .sort((a, b) => (b.streak - a.streak) || (b.score - a.score))
         .slice(0, 10);
       return res.status(200).json({ leaders });
     }
