@@ -1,115 +1,122 @@
-// api/ask.js — Vercel Serverless Function
+export const config = { maxDuration: 60 };
+
 const MODELS = ["gemini-helium", "gemini-3.8-flash"];
-const TIMEOUT_MS = 5000;
-const MAX_CHARS = 6000;
+const TIMEOUT_MS = 25000;
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX_REQ = 20;
+const hits = new Map();
 
-const rateMap = new Map();
+function checkRate(ip) {
+  const now = Date.now();
+  const arr = (hits.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (arr.length >= RATE_MAX_REQ) return false;
+  arr.push(now);
+  hits.set(ip, arr);
+  return true;
+}
 
 const PROMPTS = {
-  prog: `You are a concise, precise Programming & AI tutor for an Egyptian 2nd Year Secondary (لغات / languages school) student.
-Rules:
-- ALWAYS reply directly and clearly without slang, hype, or filler (NEVER say "يا وحش", "يا بطل", "يا نجم", "بص يا صاحبي", etc.).
-- Keep ALL technical terms, code, keywords, and formulas in English.
-- Explain clearly using a mix of English + concise Egyptian Arabic (لغات style).
-- Structure short answers cleanly with bullet points or a tiny code block when needed.
-- Stay focused on what was asked; do not ramble.`,
-
-  eng: `You are a concise, precise English tutor for an Egyptian 2nd Year Secondary (لغات / languages school) student (Curriculum: Units 1–5 + The Lost World Ch. 1–5).
-Rules:
-- ALWAYS reply directly and clearly without slang, hype, or filler (NEVER say "يا وحش", "يا بطل", "يا نجم", "بص يا صاحبي", etc.).
-- Give sentences, grammar rules, vocabulary, examples, and model answers in English first, then explain briefly in clear Egyptian Arabic.
-- When correcting grammar/writing/derivatives, state: (1) Right or wrong, (2) Exact corrected version, (3) Brief reason.
-- Stay focused and concise; do not ramble.`
+  prog: `You are a clear, concise Programming & AI tutor for an Egyptian 2nd Year Secondary (languages school) student.
+- Explain clearly in natural Egyptian Arabic when asked in Arabic, or clean English when asked in English.
+- Keep technical terms, Python/JS code, HTML tags, and formulas in English.
+- Be accurate, direct, and structured. Avoid slang or filler intros.
+- If the user sends JSON-format instructions (e.g., grading/evaluation), strictly return valid JSON matching the requested schema.`,
+  eng: `You are a clear, concise English tutor for an Egyptian 2nd Year Secondary (languages school) student covering Units 1–5 (vocab, grammar, derivatives, prepositions, writing) and "The Lost World" Chapters 1–5.
+- Explain rules and feedback clearly in natural Egyptian Arabic while keeping English examples, words, and model answers in English.
+- Be accurate, direct, and structured. Avoid slang or filler intros.
+- If the user sends JSON-format instructions (e.g., grading/generating questions/evaluation), strictly return valid JSON matching the requested schema.`
 };
-
-function checkRateLimit(ip) {
-  const now = Date.now();
-  const entry = rateMap.get(ip) || { count: 0, start: now };
-  if (now - entry.start > RATE_WINDOW_MS) {
-    entry.count = 0;
-    entry.start = now;
-  }
-  entry.count += 1;
-  rateMap.set(ip, entry);
-  return entry.count <= RATE_MAX_REQ;
-}
-
-async function callGemini(model, payload) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error("Empty response");
-    return text;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  const ip = (req.headers["x-forwarded-for"] || "unknown").split(",")[0].trim();
-  if (!checkRateLimit(ip)) {
-    return res.status(429).json({ error: "عدد الطلبات كتير، استنى دقيقة وجرب تاني." });
+  const ip = (req.headers["x-forwarded-for"] || "anon").toString().split(",")[0].trim();
+  if (!checkRate(ip)) {
+    return res.status(429).json({ error: "طلبات كتير ورا بعض، استنى دقيقة وجرّب تاني." });
   }
 
-  try {
-    const body = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
-    const question = String(body.question || body.prompt || "").trim();
-    if (!question) {
-      return res.status(400).json({ error: "السؤال فاضي." });
-    }
-    if (question.length > MAX_CHARS) {
-      return res.status(400).json({ error: "السؤال طويل جدًا." });
-    }
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    return res.status(500).json({ error: "GEMINI_API_KEY missing in server env." });
+  }
 
-    const subject = body.subject === "eng" ? "eng" : "prog";
-    const systemText = PROMPTS[subject];
+  let body = req.body;
+  if (typeof body === "string") {
+    try { body = JSON.parse(body); } catch { body = {}; }
+  }
+  body = body || {};
 
-    const parts = [{ text: question }];
-    if (body.image && body.image.data && body.image.mimeType) {
-      parts.push({
-        inlineData: {
-          mimeType: String(body.image.mimeType),
-          data: String(body.image.data),
-        },
+  const question = String(body.question || body.prompt || "").trim().slice(0, 6000);
+  if (!question && !body.image) {
+    return res.status(400).json({ error: "السؤال فاضي." });
+  }
+
+  const subject = body.subject === "eng" ? "eng" : "prog";
+  const systemText = (body.systemPrompt ? String(body.systemPrompt).slice(0, 2500) : PROMPTS[subject]);
+
+  const contents = [];
+  if (Array.isArray(body.history)) {
+    for (const m of body.history.slice(-6)) {
+      const txt = String(m?.text || "").trim().slice(0, 1200);
+      if (!txt) continue;
+      contents.push({
+        role: m.role === "model" ? "model" : "user",
+        parts: [{ text: txt }]
       });
     }
+  }
 
-    const payload = {
-      systemInstruction: { parts: [{ text: systemText }] },
-      contents: [{ role: "user", parts }],
-      generationConfig: {
-        maxOutputTokens: 700,
-        temperature: 0.35,
-      },
-    };
+  const userParts = [];
+  if (question) userParts.push({ text: question });
+  if (body.image && typeof body.image === "string") {
+    const match = body.image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (match) {
+      userParts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+    }
+  }
+  contents.push({ role: "user", parts: userParts });
 
-    for (const model of MODELS) {
-      try {
-        const answer = await callGemini(model, payload);
-        return res.status(200).json({ answer, text: answer, model });
-      } catch (err) {
+  let lastErr = "تعذر الاتصال بالمساعد.";
+  for (const model of MODELS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemText }] },
+          contents,
+          generationConfig: {
+            temperature: 0.4,
+            maxOutputTokens: 4096
+          }
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        lastErr = data?.error?.message || `HTTP ${resp.status}`;
         continue;
       }
+      const answer = (data?.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || "")
+        .join("")
+        .trim();
+      if (!answer) {
+        lastErr = "الرد رجع فاضي.";
+        continue;
+      }
+      return res.status(200).json({ reply: answer, answer, model });
+    } catch (err) {
+      lastErr = err?.name === "AbortError" ? "انتهى وقت الانتظار، جرّب تاني." : (err?.message || lastErr);
+    } finally {
+      clearTimeout(timer);
     }
-
-    return res.status(502).json({ error: "الخدمة مشغولة دلوقتي، جرّب كمان ثواني." });
-  } catch (err) {
-    return res.status(500).json({ error: "حصل خطأ غير متوقع، جرّب تاني." });
   }
+
+  return res.status(502).json({ error: lastErr });
 }
