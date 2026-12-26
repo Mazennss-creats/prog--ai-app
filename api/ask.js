@@ -1,6 +1,6 @@
 export const config = { maxDuration: 60 };
 
-const MODELS = ["gemini-helium", "gemini-3.8-flash"];
+const MODELS = ["gemini-helium", "gemini-3.8-flash , gemini-3.5-flash-lite"];
 const TIMEOUT_MS = 25000;
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX_REQ = 20;
