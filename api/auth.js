@@ -1,10 +1,16 @@
 // Vercel Serverless Function: api/auth.js
 import crypto from "node:crypto";
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
-const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+const SUPABASE_URL = (process.env.SUPABASE_URL || "")
+  .trim()
+  .replace(/\/+$/, "")
+  .replace(/\/rest\/v1$/i, "");
+const SUPABASE_KEY = (
+  process.env.SUPABASE_SERVICE_KEY ||
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  ""
+).trim();
 
-// Simple in-memory rate limit per IP/username (helps block brute-force bursts on warm instances)
 const LOGIN_ATTEMPTS = new Map();
 const MAX_ATTEMPTS = 8;
 const WINDOW_MS = 10 * 60 * 1000;
@@ -24,6 +30,8 @@ function checkRateLimit(key) {
 function clearRateLimit(key) {
   LOGIN_ATTEMPTS.delete(key);
 }
+
+const exact = (s) => String(s || "").replace(/[\\%_]/g, "\\$&");
 
 function sbHeaders(extra = {}) {
   const headers = {
@@ -124,10 +132,13 @@ export default async function handler(req, res) {
       if (username.length < 3 || username.length > 30) {
         return res.status(400).json({ error: "اسم المستخدم لازم يكون بين 3 و 30 حرف." });
       }
+      if (username.includes("*")) {
+        return res.status(400).json({ error: "اسم المستخدم لا يجب أن يحتوي على الرمز *." });
+      }
       const pwErr = validatePassword(password);
       if (pwErr) return res.status(400).json({ error: pwErr });
 
-      const existing = await sbFetch(`study_users?username=ilike.${encodeURIComponent(username)}&select=id&limit=1`);
+      const existing = await sbFetch(`study_users?username=ilike.${encodeURIComponent(exact(username))}&select=id&limit=1`);
       if (Array.isArray(existing) && existing.length > 0) {
         return res.status(409).json({ error: "اسم المستخدم ده موجود قبل كده، جرّب اسم تاني." });
       }
@@ -159,6 +170,9 @@ export default async function handler(req, res) {
       const username = String(body.username || "").trim();
       const password = String(body.password || "");
       if (!username || !password) return res.status(400).json({ error: "اكتب اسم المستخدم وكلمة السر." });
+      if (username.includes("*")) {
+        return res.status(400).json({ error: "اسم المستخدم غير صالح." });
+      }
 
       const rlKey = `${clientIp}:${username.toLowerCase()}`;
       if (!checkRateLimit(rlKey)) {
@@ -166,7 +180,7 @@ export default async function handler(req, res) {
       }
 
       const users = await sbFetch(
-        `study_users?username=ilike.${encodeURIComponent(username)}&select=id,username,password_hash,progress,updated_at&limit=1`
+        `study_users?username=ilike.${encodeURIComponent(exact(username))}&select=id,username,password_hash,progress,updated_at&limit=1`
       );
       const user = Array.isArray(users) ? users[0] : null;
       if (!user || !verifyPassword(password, user.password_hash)) {
@@ -227,7 +241,6 @@ export default async function handler(req, res) {
         method: "PATCH",
         body: JSON.stringify({ password_hash: hashPassword(newPassword) }),
       });
-      // Invalidate all OLD sessions for this user except the current one
       await sbFetch(
         `study_sessions?user_id=eq.${encodeURIComponent(user.id)}&token=neq.${encodeURIComponent(currentToken)}`,
         { method: "DELETE" }
