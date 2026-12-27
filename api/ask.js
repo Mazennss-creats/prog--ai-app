@@ -1,6 +1,23 @@
 // Vercel Serverless Function: api/ask.js
 const MODELS = ["gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
 
+// Per-IP rate limit (blocks spam bursts on warm instances)
+const ASK_LIMITS = new Map();
+const MAX_REQ_PER_MIN = 20;
+const WINDOW_MS = 60 * 1000;
+
+function checkRate(ip) {
+  const now = Date.now();
+  const entry = ASK_LIMITS.get(ip);
+  if (!entry || now > entry.resetAt) {
+    ASK_LIMITS.set(ip, { count: 1, resetAt: now + WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= MAX_REQ_PER_MIN) return false;
+  entry.count += 1;
+  return true;
+}
+
 const PROG_SYSTEM =
   "أنت مدرس برمجة وذكاء اصطناعي مصري شاطر لطالب تانية بكالوريا لغات (ترم أول: Unit 1 IT & Society, Unit 2 Cybersecurity, Unit 3 Web Applications, Unit 4 Web & Media Design). " +
   "اشرح بالمصري البسيط والواضح في نقاط مرتبة، مع كتابة المصطلحات الإنجليزية الرسمية كما في الكتاب، وإعطاء مثال بسيط لو مفيد، ونصيحة للامتحان لو السؤال فيه فخ شائع.";
@@ -17,6 +34,11 @@ const ENG_GRADE_SYSTEM =
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
+  }
+
+  const clientIp = String(req.headers["x-forwarded-for"] || "unknown").split(",")[0].trim();
+  if (!checkRate(clientIp)) {
+    return res.status(429).json({ error: "طلبات كتير ورا بعض — استنى دقيقة وجرّب تاني." });
   }
 
   const apiKey = process.env.GEMINI_API_KEY;
@@ -38,8 +60,8 @@ export default async function handler(req, res) {
       : (subject === "eng" ? ENG_SYSTEM : PROG_SYSTEM);
 
     const contents = [];
-    // Never include chat history during grading
-    if (!isGrade && Array.isArray(body.history)) {
+    // Never include chat history during grading/evaluation
+    if (!body.mode && Array.isArray(body.history)) {
       for (const h of body.history.slice(-6)) {
         if (!h || !h.text) continue;
         contents.push({
@@ -63,7 +85,7 @@ export default async function handler(req, res) {
     const payload = {
       systemInstruction: { parts: [{ text: systemText }] },
       contents,
-      generationConfig: { temperature: isGrade ? 0.25 : 0.45, maxOutputTokens: 1400 },
+      generationConfig: { temperature: isGrade ? 0.25 : 0.45, maxOutputTokens: 4096 },
     };
 
     let lastError = "Gemini API error";
