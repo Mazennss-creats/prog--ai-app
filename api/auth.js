@@ -1,256 +1,273 @@
+// Vercel Serverless Function: api/auth.js
 import crypto from "node:crypto";
 
-const SUPA_URL = () => (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "").replace(/\/rest\/v1$/i, "");
-const SUPA_KEY = () => (process.env.SUPABASE_SERVICE_KEY || "").trim();
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
-function supaHeaders(extra = {}) {
-  const key = SUPA_KEY();
-  const h = {
-    apikey: key,
+// Simple in-memory rate limit per IP/username (helps block brute-force bursts on warm instances)
+const LOGIN_ATTEMPTS = new Map();
+const MAX_ATTEMPTS = 8;
+const WINDOW_MS = 10 * 60 * 1000;
+
+function checkRateLimit(key) {
+  const now = Date.now();
+  const entry = LOGIN_ATTEMPTS.get(key);
+  if (!entry || now > entry.resetAt) {
+    LOGIN_ATTEMPTS.set(key, { count: 1, resetAt: now + WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= MAX_ATTEMPTS) return false;
+  entry.count += 1;
+  return true;
+}
+
+function clearRateLimit(key) {
+  LOGIN_ATTEMPTS.delete(key);
+}
+
+function sbHeaders(extra = {}) {
+  const headers = {
+    apikey: SUPABASE_KEY,
     "Content-Type": "application/json",
     "User-Agent": "tanya-thanawy-api/1.0",
-    ...extra
+    ...extra,
   };
-  if (!key.startsWith("sb_secret_")) {
-    h.Authorization = `Bearer ${key}`;
+  if (SUPABASE_KEY && !SUPABASE_KEY.startsWith("sb_secret_")) {
+    headers.Authorization = `Bearer ${SUPABASE_KEY}`;
   }
-  return h;
+  return headers;
 }
 
-function errDetail(resp) {
-  const d = resp?.data?.message || resp?.data?.hint || (typeof resp?.data === "string" ? resp.data.slice(0, 120) : "");
-  return `HTTP ${resp?.status}${d ? ": " + d : ""}`;
-}
-
-function validatePassword(pw) {
-  const s = String(pw || "");
-  if (s.length < 5) return "كلمة السر لازم تكون 5 حروف أو أكتر.";
-  if (!/^[\x21-\x7E]+$/.test(s)) return "كلمة السر لا يجب أن تحتوي على إيموجي أو مسافات أو رموز غير مدعومة.";
-  if (!/[A-Za-z]/.test(s)) return "كلمة السر يجب أن تحتوي على حرف إنجليزي واحد على الأقل.";
-  return null;
-}
-
-async function sb(path, options = {}) {
-  const base = SUPA_URL();
-  const key = SUPA_KEY();
-  if (!base || !key) {
-    return { ok: false, status: 500, data: { message: "Missing SUPABASE_URL or SUPABASE_SERVICE_KEY" } };
-  }
-  const resp = await fetch(`${base}/rest/v1/${path}`, {
+async function sbFetch(path, options = {}) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) throw new Error("Supabase environment variables are missing.");
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     ...options,
-    headers: supaHeaders(options.headers || {})
+    headers: sbHeaders(options.headers || {}),
   });
-  const text = await resp.text();
+  const text = await r.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  return { ok: resp.ok, status: resp.status, data };
+  if (!r.ok) {
+    const msg = (data && (data.message || data.error_description || data.error)) || `Supabase HTTP ${r.status}`;
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
+  return data;
 }
 
-function hashPassword(password, saltHex) {
-  const salt = saltHex || crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(String(password), salt, 64).toString("hex");
-  return `${salt}:${derived}`;
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${hash}`;
 }
 
 function verifyPassword(password, stored) {
   if (!stored || !stored.includes(":")) return false;
-  const [salt, keyHex] = stored.split(":");
-  const derived = crypto.scryptSync(String(password), salt, 64);
-  const storedBuf = Buffer.from(keyHex, "hex");
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
+  const [salt, key] = stored.split(":");
+  const hash = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(key, "hex");
+  if (hash.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(hash, keyBuf);
 }
 
-function calcScore(progress) {
-  if (!progress || typeof progress !== "object") return 0;
-  let score = 0;
-  try {
-    const p = progress.prog && typeof progress.prog === "object" ? progress.prog : {};
-    const e = progress.eng && typeof progress.eng === "object" ? progress.eng : {};
-    score += Object.keys(p.completedLessons || p.doneLessons || {}).length * 10;
-    score += Object.keys(p.mcqCorrect || p.solved || {}).length * 2;
-    if (Array.isArray(p.completed)) score += p.completed.length * 10;
-    if (Array.isArray(e.vocabDone)) score += e.vocabDone.length;
-    if (e.derivSolved && typeof e.derivSolved === "object") score += Object.keys(e.derivSolved).length * 2;
-    if (e.quizStats && typeof e.quizStats.correct === "number") score += e.quizStats.correct * 2;
-    score += Number(p.xp || 0) + Number(e.xp || 0);
-  } catch {}
-  return Math.max(0, Math.round(score));
+function validatePassword(pw) {
+  if (typeof pw !== "string" || pw.length < 5) return "كلمة السر لازم تكون 5 حروف أو أكتر.";
+  if (!/^[\x21-\x7E]+$/.test(pw)) return "كلمة السر لا يجب أن تحتوي على إيموجي أو مسافات أو رموز غير مدعومة (استخدم حروف إنجليزية وأرقام فقط).";
+  if (!/[A-Za-z]/.test(pw)) return "كلمة السر يجب أن تحتوي على حرف إنجليزي واحد على الأقل.";
+  return null;
+}
+
+function extractStats(progress) {
+  const p = progress && typeof progress === "object" ? progress : {};
+  const prog = p.prog && typeof p.prog === "object" ? p.prog : {};
+  const eng = p.eng && typeof p.eng === "object" ? p.eng : {};
+  const progPts = Number(prog.points ?? (prog.stats && prog.stats.points) ?? 0) || 0;
+  const engPts = Number(eng.points ?? eng.pts ?? 0) || 0;
+  const progStreak = Number(prog.streak ?? (prog.stats && prog.stats.streak) ?? 0) || 0;
+  const engStreak = Number(eng.streak ?? 0) || 0;
+  return { score: progPts + engPts, streak: Math.max(progStreak, engStreak) };
+}
+
+function newToken() {
+  return crypto.randomBytes(32).toString("hex");
 }
 
 async function getSessionUser(token) {
   if (!token) return null;
-  const s = await sb(`study_sessions?token=eq.${encodeURIComponent(token)}&select=user_id`);
-  if (!s.ok || !Array.isArray(s.data) || !s.data[0]) return null;
-  const uid = s.data[0].user_id;
-  const u = await sb(`study_users?id=eq.${encodeURIComponent(uid)}&select=id,username,password_hash,progress,updated_at`);
-  if (!u.ok || !Array.isArray(u.data) || !u.data[0]) return null;
-  return u.data[0];
+  const sessions = await sbFetch(
+    `study_sessions?token=eq.${encodeURIComponent(token)}&select=token,user_id,expires_at&limit=1`
+  );
+  const sess = Array.isArray(sessions) ? sessions[0] : null;
+  if (!sess) return null;
+  if (sess.expires_at && Date.parse(sess.expires_at) < Date.now()) {
+    await sbFetch(`study_sessions?token=eq.${encodeURIComponent(token)}`, { method: "DELETE" }).catch(() => {});
+    return null;
+  }
+  const users = await sbFetch(
+    `study_users?id=eq.${encodeURIComponent(sess.user_id)}&select=id,username,password_hash,progress,updated_at&limit=1`
+  );
+  return Array.isArray(users) ? users[0] || null : null;
 }
 
 export default async function handler(req, res) {
-  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
-
-  let body = req.body;
-  if (typeof body === "string") {
-    try { body = JSON.parse(body); } catch { body = {}; }
-  }
-  body = body || {};
-  const action = String(body.action || "").trim();
+  if (req.method !== "POST") return res.status(405).json({ error: "Method Not Allowed" });
 
   try {
+    const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
+    const action = String(body.action || "").trim();
+    const clientIp = String(req.headers["x-forwarded-for"] || "unknown").split(",")[0].trim();
+
     if (action === "register") {
-      const username = String(body.username || "").trim().slice(0, 32);
+      const username = String(body.username || "").trim();
       const password = String(body.password || "");
-      if (username.length < 2) return res.status(400).json({ error: "اكتب اسم مستخدم (حرفين أو أكتر)." });
+      if (username.length < 3 || username.length > 30) {
+        return res.status(400).json({ error: "اسم المستخدم لازم يكون بين 3 و 30 حرف." });
+      }
       const pwErr = validatePassword(password);
       if (pwErr) return res.status(400).json({ error: pwErr });
 
-      const existing = await sb(`study_users?username=eq.${encodeURIComponent(username)}&select=id`);
-      if (existing.ok && Array.isArray(existing.data) && existing.data.length > 0) {
+      const existing = await sbFetch(`study_users?username=ilike.${encodeURIComponent(username)}&select=id&limit=1`);
+      if (Array.isArray(existing) && existing.length > 0) {
         return res.status(409).json({ error: "اسم المستخدم ده موجود قبل كده، جرّب اسم تاني." });
       }
-      if (!existing.ok) {
-        return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (${errDetail(existing)}).` });
-      }
 
-      const now = new Date().toISOString();
       const progress = body.progress && typeof body.progress === "object" ? body.progress : {};
-      const ins = await sb("study_users", {
+      const now = new Date().toISOString();
+      const created = await sbFetch("study_users", {
         method: "POST",
         headers: { Prefer: "return=representation" },
-        body: JSON.stringify({
-          username,
-          password_hash: hashPassword(password),
-          progress,
-          updated_at: now
-        })
+        body: JSON.stringify({ username, password_hash: hashPassword(password), progress, updated_at: now }),
       });
-      if (!ins.ok || !Array.isArray(ins.data) || !ins.data[0]) {
-        return res.status(502).json({ error: `تعذر إنشاء الحساب (${errDetail(ins)}).` });
-      }
-
-      const user = ins.data[0];
-      const token = crypto.randomBytes(32).toString("hex");
-      const ses = await sb("study_sessions", {
+      const user = Array.isArray(created) ? created[0] : created;
+      const token = newToken();
+      const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 60).toISOString();
+      await sbFetch("study_sessions", {
         method: "POST",
-        body: JSON.stringify({ token, user_id: user.id })
+        body: JSON.stringify({ token, user_id: user.id, expires_at: expiresAt }),
       });
-      if (!ses.ok) {
-        return res.status(502).json({ error: `تم إنشاء الحساب لكن فشل فتح الجلسة (${errDetail(ses)}).` });
-      }
 
       return res.status(200).json({
         token,
-        user: { username: user.username },
+        user: { id: user.id, username: user.username },
         progress: user.progress || {},
-        updated_at: user.updated_at || now
+        updated_at: user.updated_at || now,
       });
     }
 
     if (action === "login") {
       const username = String(body.username || "").trim();
       const password = String(body.password || "");
-      const u = await sb(`study_users?username=eq.${encodeURIComponent(username)}&select=id,username,password_hash,progress,updated_at`);
-      if (!u.ok) return res.status(502).json({ error: `تعذر الاتصال بقاعدة البيانات (${errDetail(u)}).` });
-      const user = Array.isArray(u.data) ? u.data[0] : null;
-      if (!user || !verifyPassword(password, user.password_hash)) {
-        return res.status(401).json({ error: "اسم المستخدم أو كلمة السر غلط." });
+      if (!username || !password) return res.status(400).json({ error: "اكتب اسم المستخدم وكلمة السر." });
+
+      const rlKey = `${clientIp}:${username.toLowerCase()}`;
+      if (!checkRateLimit(rlKey)) {
+        return res.status(429).json({ error: "محاولات كتير غلط — استنى 10 دقايق وجرّب تاني." });
       }
-      const token = crypto.randomBytes(32).toString("hex");
-      await sb("study_sessions", {
+
+      const users = await sbFetch(
+        `study_users?username=ilike.${encodeURIComponent(username)}&select=id,username,password_hash,progress,updated_at&limit=1`
+      );
+      const user = Array.isArray(users) ? users[0] : null;
+      if (!user || !verifyPassword(password, user.password_hash)) {
+        return res.status(401).json({ error: "اسم المستخدم أو كلمة السر غلط، تأكد وجرّب تاني." });
+      }
+
+      clearRateLimit(rlKey);
+      const token = newToken();
+      const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 60).toISOString();
+      await sbFetch("study_sessions", {
         method: "POST",
-        body: JSON.stringify({ token, user_id: user.id })
+        body: JSON.stringify({ token, user_id: user.id, expires_at: expiresAt }),
       });
+
       return res.status(200).json({
         token,
-        user: { username: user.username },
+        user: { id: user.id, username: user.username },
         progress: user.progress || {},
-        updated_at: user.updated_at || null
+        updated_at: user.updated_at,
       });
     }
 
     if (action === "me") {
-      const user = await getSessionUser(body.token);
-      if (!user) return res.status(401).json({ error: "الجلسة انتهت، سجّل دخول تاني." });
+      const user = await getSessionUser(String(body.token || ""));
+      if (!user) return res.status(401).json({ error: "الجلسة غير صالحة أو منتهية." });
       return res.status(200).json({
-        user: { username: user.username },
+        user: { id: user.id, username: user.username },
         progress: user.progress || {},
-        updated_at: user.updated_at || null
+        updated_at: user.updated_at,
       });
     }
 
     if (action === "sync") {
-      const user = await getSessionUser(body.token);
-      if (!user) return res.status(401).json({ error: "الجلسة انتهت." });
+      const user = await getSessionUser(String(body.token || ""));
+      if (!user) return res.status(401).json({ error: "الجلسة غير صالحة أو منتهية." });
       const progress = body.progress && typeof body.progress === "object" ? body.progress : {};
       const now = new Date().toISOString();
-      const upd = await sb(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
+      await sbFetch(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
         method: "PATCH",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify({ progress, updated_at: now })
+        body: JSON.stringify({ progress, updated_at: now }),
       });
-      if (!upd.ok) return res.status(502).json({ error: `فشل حفظ التقدم (${errDetail(upd)}).` });
       return res.status(200).json({ ok: true, updated_at: now });
     }
 
     if (action === "change_password") {
-      const user = await getSessionUser(body.token);
-      if (!user) return res.status(401).json({ error: "الجلسة انتهت، سجّل دخول تاني." });
+      const currentToken = String(body.token || "");
+      const user = await getSessionUser(currentToken);
+      if (!user) return res.status(401).json({ error: "الجلسة غير صالحة أو منتهية." });
       const oldPassword = String(body.oldPassword || "");
       const newPassword = String(body.newPassword || "");
       if (!verifyPassword(oldPassword, user.password_hash)) {
-        return res.status(400).json({ error: "كلمة السر الحالية غلط." });
+        return res.status(400).json({ error: "كلمة السر الحالية غير صحيحة." });
       }
       const pwErr = validatePassword(newPassword);
       if (pwErr) return res.status(400).json({ error: pwErr });
-      const upd = await sb(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
+
+      await sbFetch(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ password_hash: hashPassword(newPassword), updated_at: new Date().toISOString() })
+        body: JSON.stringify({ password_hash: hashPassword(newPassword) }),
       });
-      if (!upd.ok) return res.status(502).json({ error: `فشل التحديث (${errDetail(upd)}).` });
-      return res.status(200).json({ ok: true });
-    }
+      // Invalidate all OLD sessions for this user except the current one
+      await sbFetch(
+        `study_sessions?user_id=eq.${encodeURIComponent(user.id)}&token=neq.${encodeURIComponent(currentToken)}`,
+        { method: "DELETE" }
+      ).catch(() => {});
 
-    if (action === "leaderboard") {
-      const rows = await sb("study_users?select=username,progress&limit=100");
-      if (!rows.ok || !Array.isArray(rows.data)) {
-        return res.status(502).json({ error: `تعذر تحميل المتصدرين (${errDetail(rows)}).` });
-      }
-      const leaders = rows.data
-        .map((r) => {
-          const p = r.progress && r.progress.prog ? r.progress.prog : {};
-          const e = r.progress && r.progress.eng ? r.progress.eng : {};
-          const streak = Math.max(Number(p.streak || 0), Number(e.streak || 0));
-          return { username: r.username, streak, score: calcScore(r.progress) };
-        })
-        .sort((a, b) => (b.streak - a.streak) || (b.score - a.score))
-        .slice(0, 10);
-      return res.status(200).json({ leaders });
-    }
-
-    if (action === "report_bug") {
-      const reporter = String(body.reporter || "Guest").trim().slice(0, 60);
-      const page = String(body.page || "").trim().slice(0, 120);
-      const details = String(body.details || "").trim().slice(0, 1500);
-      if (details.length < 3) return res.status(400).json({ error: "اكتب تفاصيل المشكلة." });
-      const ins = await sb("bug_reports", {
-        method: "POST",
-        body: JSON.stringify({ reporter, page, details })
-      });
-      if (!ins.ok) return res.status(502).json({ error: `تعذر إرسال البلاغ (${errDetail(ins)}).` });
       return res.status(200).json({ ok: true });
     }
 
     if (action === "logout") {
-      if (body.token) {
-        await sb(`study_sessions?token=eq.${encodeURIComponent(body.token)}`, { method: "DELETE" });
-      }
+      const token = String(body.token || "");
+      if (token) await sbFetch(`study_sessions?token=eq.${encodeURIComponent(token)}`, { method: "DELETE" }).catch(() => {});
       return res.status(200).json({ ok: true });
     }
 
-    return res.status(400).json({ error: "Unknown action." });
+    if (action === "leaderboard") {
+      const users = await sbFetch("study_users?select=username,progress&limit=1000");
+      const leaders = (Array.isArray(users) ? users : [])
+        .map((u) => {
+          const st = extractStats(u.progress);
+          return { username: u.username, streak: st.streak, score: st.score };
+        })
+        .sort((a, b) => (b.streak - a.streak) || (b.score - a.score))
+        .slice(0, 20);
+      return res.status(200).json({ leaders });
+    }
+
+    if (action === "report_bug") {
+      const reporter = String(body.reporter || "Guest").slice(0, 60);
+      const page = String(body.page || "").slice(0, 120);
+      const details = String(body.details || "").trim().slice(0, 1000);
+      if (!details) return res.status(400).json({ error: "اكتب وصف المشكلة." });
+      await sbFetch("bug_reports", {
+        method: "POST",
+        body: JSON.stringify({ reporter, page, details, created_at: new Date().toISOString() }),
+      });
+      return res.status(200).json({ ok: true });
+    }
+
+    return res.status(400).json({ error: "Unknown action" });
   } catch (err) {
-    return res.status(500).json({ error: err?.message || "Server error" });
+    return res.status(err.status || 500).json({ error: err.message || "Server error" });
   }
 }
