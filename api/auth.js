@@ -22,6 +22,14 @@ function errDetail(resp) {
   return `HTTP ${resp?.status}${d ? ": " + d : ""}`;
 }
 
+function validatePassword(pw) {
+  const s = String(pw || "");
+  if (s.length < 5) return "كلمة السر لازم تكون 5 حروف أو أكتر.";
+  if (!/^[\x21-\x7E]+$/.test(s)) return "كلمة السر لا يجب أن تحتوي على إيموجي أو مسافات أو رموز غير مدعومة.";
+  if (!/[A-Za-z]/.test(s)) return "كلمة السر يجب أن تحتوي على حرف إنجليزي واحد على الأقل.";
+  return null;
+}
+
 async function sb(path, options = {}) {
   const base = SUPA_URL();
   const key = SUPA_KEY();
@@ -95,7 +103,8 @@ export default async function handler(req, res) {
       const username = String(body.username || "").trim().slice(0, 32);
       const password = String(body.password || "");
       if (username.length < 2) return res.status(400).json({ error: "اكتب اسم مستخدم (حرفين أو أكتر)." });
-      if (password.length < 5) return res.status(400).json({ error: "كلمة السر لازم تكون 5 حروف أو أكتر." });
+      const pwErr = validatePassword(password);
+      if (pwErr) return res.status(400).json({ error: pwErr });
 
       const existing = await sb(`study_users?username=eq.${encodeURIComponent(username)}&select=id`);
       if (existing.ok && Array.isArray(existing.data) && existing.data.length > 0) {
@@ -193,9 +202,8 @@ export default async function handler(req, res) {
       if (!verifyPassword(oldPassword, user.password_hash)) {
         return res.status(400).json({ error: "كلمة السر الحالية غلط." });
       }
-      if (newPassword.length < 5) {
-        return res.status(400).json({ error: "كلمة السر الجديدة لازم تكون 5 حروف أو أكتر." });
-      }
+      const pwErr = validatePassword(newPassword);
+      if (pwErr) return res.status(400).json({ error: pwErr });
       const upd = await sb(`study_users?id=eq.${encodeURIComponent(user.id)}`, {
         method: "PATCH",
         body: JSON.stringify({ password_hash: hashPassword(newPassword), updated_at: new Date().toISOString() })
