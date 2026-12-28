@@ -1,4 +1,10 @@
 {
+  "rewrites": [
+    {
+      "source": "/og-image.png",
+      "destination": "/og-image.png.JPEG"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",
