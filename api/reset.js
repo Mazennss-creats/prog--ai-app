@@ -34,6 +34,8 @@ const validPassword = (pw) => pw.length >= 5 && pw.length <= 100 && /^[\x21-\x7E
 const cleanEmail = (v) => String(v || "").trim().toLowerCase();
 const validEmail = (v) => v.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 const exact = (v) => encodeURIComponent(String(v).replace(/[\\%_]/g, "\\$&"));
+const escHtml = (v) =>
+  String(v || "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 
 const HITS = new Map();
 function allow(key, max, ms) {
@@ -42,14 +44,91 @@ function allow(key, max, ms) {
   return ++e.n <= max;
 }
 
+function buildResetEmailHtml(username, code) {
+  const safeUser = escHtml(username);
+  const safeCode = escHtml(code);
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>رمز استعادة كلمة المرور | Tanya Study</title>
+</head>
+<body style="margin:0;padding:0;background-color:#0b1120;font-family:system-ui,-apple-system,'Segoe UI',Tahoma,Arial,sans-serif;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#0b1120;padding:28px 14px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:520px;background-color:#131c31;border:1px solid #26324d;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td align="center" style="background-color:#1b253d;padding:26px 24px;border-bottom:1px solid #26324d;">
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td valign="middle" style="padding-left:12px;">
+                    <img src="https://tanya-thanawy-study.vercel.app/logo.png" width="42" height="42" alt="Tanya Study" style="display:block;border-radius:10px;border:0;" />
+                  </td>
+                  <td valign="middle">
+                    <span style="font-size:24px;font-weight:800;color:#60a5fa;letter-spacing:0.3px;">Tanya Study</span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding:34px 28px 30px;direction:rtl;text-align:center;">
+              <p style="margin:0 0 10px;font-size:16px;line-height:1.7;color:#cbd5e1;">
+                أهلاً <strong style="color:#f8fafc;">${safeUser}</strong>،
+              </p>
+              <p style="margin:0 0 22px;font-size:18px;line-height:1.7;color:#f1f5f9;font-weight:700;">
+                استخدم الكود التالي لإعادة تعيين كلمة المرور لحسابك
+              </p>
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 14px;">
+                <tr>
+                  <td align="center" style="background-color:#0b1120;border:1.5px solid #3b82f6;border-radius:12px;padding:14px 26px;">
+                    <span style="font-family:'SFMono-Regular',Consolas,'Courier New',monospace;font-size:32px;font-weight:900;letter-spacing:8px;color:#ffffff;direction:ltr;display:inline-block;user-select:all;-webkit-user-select:all;">${safeCode}</span>
+                  </td>
+                </tr>
+              </table>
+              <p style="margin:0 0 22px;font-size:13px;color:#93c5fd;">
+                اضغط مرة واحدة على الكود لتحديده ونسخه &bull; صالح لمدة 15 دقيقة
+              </p>
+              <p style="margin:0 0 24px;font-size:14px;line-height:1.75;color:#cbd5e1;">
+                إذا تلقيت هذه الرسالة عن طريق الخطأ أو لم تطلب إعادة التعيين، فيرجى تجاهلها بأمان.
+              </p>
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto;">
+                <tr>
+                  <td align="center" bgcolor="#2563eb" style="border-radius:10px;">
+                    <a href="https://tanya-thanawy-study.vercel.app/" target="_blank" style="display:inline-block;padding:13px 34px;font-size:15px;font-weight:700;color:#ffffff;text-decoration:none;">
+                      افتح منصة Tanya Study
+                    </a>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="background-color:#1b253d;padding:18px 24px;border-top:1px solid #26324d;">
+              <p style="margin:0;font-size:12px;color:#94a3b8;direction:ltr;">
+                <span style="color:#60a5fa;font-weight:700;">Tanya Study</span> &bull; 2nd Baccalaureate Study Platform
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
 async function sendCode(to, username, code) {
   const mailer = nodemailer.createTransport({ service: "gmail", auth: { user: GMAIL_USER, pass: GMAIL_PASS } });
   try {
     await mailer.sendMail({
-      from: { name: "Tanya Thanawy Study", address: GMAIL_USER },
+      from: { name: "Tanya Study", address: GMAIL_USER },
       to,
-      subject: "Your password reset code",
+      subject: "كود استعادة كلمة المرور | Tanya Study",
       text: `Username: ${username}\nCode: ${code}\nThis code is valid for 15 minutes. If you did not request it, ignore this email.`,
+      html: buildResetEmailHtml(username, code),
     });
   } catch (e) {
     console.error("Gmail error", e.message);
