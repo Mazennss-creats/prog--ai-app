@@ -45,10 +45,10 @@ async function sendCode(to, username, code) {
   const mailer = nodemailer.createTransport({ service: "gmail", auth: { user: GMAIL_USER, pass: GMAIL_PASS } });
   try {
     await mailer.sendMail({
-      from: { name: "ذاكر تانية بكالوريا", address: GMAIL_USER },
+      from: { name: "Tanya Thanawy Study", address: GMAIL_USER },
       to,
-      subject: "كود استرجاع كلمة السر",
-      text: `اسم المستخدم: ${username}\nالكود: ${code}\nصالح لمدة 15 دقيقة. لو ماطلبتوش، تجاهل الرسالة.`,
+      subject: "Your password reset code",
+      text: `Username: ${username}\nCode: ${code}\nThis code is valid for 15 minutes. If you did not request it, ignore this email.`,
     });
   } catch (e) {
     console.error("Gmail error", e.message);
@@ -87,15 +87,17 @@ export default async function handler(req, res) {
     }
 
     if (body.action === "request" || body.action === "confirm") {
-      if (!validEmail(email)) return fail(400, "الإيميل مش مكتوب صح.");
-      const user = (await db(`study_users?email=eq.${encodeURIComponent(email)}&select=id,username,reset_hash,reset_expires,reset_attempts,reset_sent_at,reset_day,reset_day_count&limit=1`))?.[0];
+      const name = String(body.username || "").trim();
+      if (!name || name.length > 30 || name.includes("*")) return fail(400, "اكتب اسم المستخدم صح.");
+      const like = encodeURIComponent(name.replace(/[\\%_]/g, "\\$&"));
+      const user = (await db(`study_users?username=ilike.${like}&select=id,username,email,reset_hash,reset_expires,reset_attempts,reset_sent_at,reset_day,reset_day_count&limit=1`))?.[0];
 
       if (body.action === "request") {
         if (!GMAIL_USER || !GMAIL_PASS) return fail(500, "خدمة الإيميل لسه مش متظبطة.");
         const today = new Date().toISOString().slice(0, 10);
         const count = user?.reset_day === today ? user.reset_day_count : 0;
         const cooled = !user?.reset_sent_at || Date.now() - Date.parse(user.reset_sent_at) > 60 * 1000;
-        if (user && cooled && count < 5) {
+        if (user?.email && cooled && count < 5) {
           const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
           await patch(`id=eq.${encodeURIComponent(user.id)}`, {
             reset_hash: hashCode(user.id, code),
@@ -105,9 +107,9 @@ export default async function handler(req, res) {
             reset_day: today,
             reset_day_count: count + 1,
           });
-          await sendCode(email, user.username, code);
+          await sendCode(user.email, user.username, code);
         }
-        // Same answer whether or not the email exists
+        // Same answer whether or not the account or email exists
         return res.status(200).json({ ok: true });
       }
 
