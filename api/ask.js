@@ -70,8 +70,8 @@ async function callGeminiModel({ apiKey, model, systemInstruction, contents, tim
         system_instruction: { parts: [{ text: systemInstruction }] },
         contents,
         generationConfig: {
-          temperature: 0.45,
-          maxOutputTokens: 1400
+          maxOutputTokens: 4096,
+          thinkingConfig: { thinkingLevel: model.includes("lite") ? "minimal" : "low" }
         }
       })
     });
@@ -141,10 +141,9 @@ export default async function handler(req, res) {
   }
   contents.push({ role: "user", parts: userParts });
 
-  // Safe timeout budget: 2 attempts × 14s = 28s max (well inside Vercel maxDuration: 60s)
-  const primaryModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL || "gemini-2.0-flash";
-  const models = [primaryModel, fallbackModel].filter((v, i, a) => v && a.indexOf(v) === i);
+  // Normal chat uses the fastest model; grading and photos use the stronger one first
+  const strong = mode !== "chat" || isJsonRequest || !!parsedImg;
+  const models = strong ? ["gemini-3.8-flash", "gemini-3.5-flash-lite"] : ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
 
   let lastError = null;
   for (const model of models) {
@@ -154,11 +153,12 @@ export default async function handler(req, res) {
         model,
         systemInstruction,
         contents,
-        timeoutMs: 14_000
+        timeoutMs: 25_000
       });
       return res.status(200).json({ reply, answer: reply, subject, mode });
     } catch (err) {
       lastError = err;
+      console.error(model, err.message);
     }
   }
 
