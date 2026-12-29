@@ -2,7 +2,7 @@
 // Supports: prog, eng, history, arabic | modes: chat (default), grade, eval | optional base64 image + chat history
 
 export const config = {
-  maxDuration: 60
+  maxDuration: 300
 };
 
 const VALID_SUBJECTS = new Set(["prog", "eng", "history", "arabic"]);
@@ -57,7 +57,7 @@ function parseImageDataUrl(dataUrl) {
   };
 }
 
-async function callGeminiModel({ apiKey, model, systemInstruction, contents, timeoutMs }) {
+async function callGeminiModel({ apiKey, model, systemInstruction, contents, timeoutMs, exam }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -70,8 +70,8 @@ async function callGeminiModel({ apiKey, model, systemInstruction, contents, tim
         system_instruction: { parts: [{ text: systemInstruction }] },
         contents,
         generationConfig: {
-          maxOutputTokens: 4096,
-          thinkingConfig: { thinkingLevel: model.includes("lite") ? "minimal" : "low" }
+          maxOutputTokens: exam ? 16384 : 4096,
+          thinkingConfig: { thinkingLevel: exam ? "high" : model.includes("lite") ? "minimal" : "low" }
         }
       })
     });
@@ -142,8 +142,13 @@ export default async function handler(req, res) {
   contents.push({ role: "user", parts: userParts });
 
   // Normal chat uses the fastest model; grading and photos use the stronger one first
-  const strong = mode !== "chat" || isJsonRequest || !!parsedImg;
-  const models = strong ? ["gemini-3.8-flash", "gemini-3.5-flash-lite"] : ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
+  // Exams: strongest model with deep thinking. Everything else stays fast.
+  const isExam = body.exam === true;
+  const models = isExam
+    ? ["gemini-helium", "gemini-3.8-flash"]
+    : parsedImg
+      ? ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+      : ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
 
   let lastError = null;
   for (const model of models) {
@@ -153,7 +158,8 @@ export default async function handler(req, res) {
         model,
         systemInstruction,
         contents,
-        timeoutMs: 25_000
+        timeoutMs: isExam ? 120_000 : 25_000,
+        exam: isExam
       });
       return res.status(200).json({ reply, answer: reply, subject, mode });
     } catch (err) {
