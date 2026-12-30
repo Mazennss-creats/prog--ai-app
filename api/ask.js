@@ -2,7 +2,7 @@
 // Supports: prog, eng, history, arabic | modes: chat (default), grade, eval | optional base64 image + chat history
 
 export const config = {
-  maxDuration: 300
+  maxDuration: 60
 };
 
 const VALID_SUBJECTS = new Set(["prog", "eng", "history", "arabic"]);
@@ -30,7 +30,7 @@ const SYSTEM_PROMPTS = {
 
 const COMPASS_SUFFIX = `\n\n[في الردود التعليمية العادية اختم بـ 3 سطور مختصرة تحت عنوان «بوصلة المنهج»: • المنهج طالب منك ده ليه؟ • اللي عليك بالظبط: • اللي مش عليك: — ولا تذكر كلمة AI أو الذكاء الاصطناعي.]`;
 
-// Lightweight per-instance fallback limiter (for paid scale, swap with Upstash Redis / Supabase RPC)
+// Lightweight per-instance fallback limiter
 const rateMap = new Map();
 const WINDOW_MS = 60_000;
 const MAX_REQ_PER_WINDOW = 20;
@@ -57,7 +57,7 @@ function parseImageDataUrl(dataUrl) {
   };
 }
 
-async function callGeminiModel({ apiKey, model, systemInstruction, contents, timeoutMs, exam }) {
+async function callGeminiModel({ apiKey, model, systemInstruction, contents, timeoutMs, maxOutputTokens }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -70,8 +70,8 @@ async function callGeminiModel({ apiKey, model, systemInstruction, contents, tim
         system_instruction: { parts: [{ text: systemInstruction }] },
         contents,
         generationConfig: {
-          maxOutputTokens: exam ? 16384 : 4096,
-          thinkingConfig: { thinkingLevel: exam ? "high" : model.includes("lite") ? "minimal" : "low" }
+          temperature: 0.45,
+          maxOutputTokens
         }
       })
     });
@@ -80,7 +80,7 @@ async function callGeminiModel({ apiKey, model, systemInstruction, contents, tim
       throw new Error(`HTTP ${res.status}: ${errTxt.slice(0, 180)}`);
     }
     const data = await res.json();
-    const reply = data?.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("").trim();
+    const reply = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim();
     if (!reply) throw new Error("Empty model reply");
     return reply;
   } finally {
@@ -89,8 +89,16 @@ async function callGeminiModel({ apiKey, model, systemInstruction, contents, tim
 }
 
 export default async function handler(req, res) {
-  // Basic CORS for same-origin & preview deployments
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  // Strict CORS: allow production domain & Vercel preview deployments only
+  const reqOrigin = String(req.headers.origin || "").trim();
+  const isAllowedOrigin =
+    reqOrigin === "https://tanya-thanawy-study.vercel.app" ||
+    /^https:\/\/[a-z0-9-]+-mazennss-creats\.vercel\.app$/i.test(reqOrigin) ||
+    /^http:\/\/localhost:\d+$/.test(reqOrigin);
+  if (isAllowedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+    res.setHeader("Vary", "Origin");
+  }
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.status(204).end();
@@ -118,6 +126,7 @@ export default async function handler(req, res) {
   const rawSubj = String(body.subject || "prog").toLowerCase().trim();
   const subject = VALID_SUBJECTS.has(rawSubj) ? rawSubj : "prog";
   const mode = body.mode === "grade" || body.mode === "eval" ? body.mode : "chat";
+  const isExam = body.exam === true;
 
   const isJsonRequest = /JSON\s*صافي|JSON فقط/i.test(question);
   const systemInstruction =
@@ -141,14 +150,17 @@ export default async function handler(req, res) {
   }
   contents.push({ role: "user", parts: userParts });
 
-  // Normal chat uses the fastest model; grading and photos use the stronger one first
-  // Exams: strongest model with deep thinking. Everything else stays fast.
-  const isExam = body.exam === true;
-  const models = isExam
-    ? ["gemini-helium", "gemini-3.8-flash"]
-    : parsedImg
-      ? ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
-      : ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
+  // Active Gemini 3 models (gemini-2.0-flash is shut down, gemini-2.5-flash is deprecated)
+  const defaultModels = isExam || parsedImg
+    ? ["gemini-3.8-flash", "gemini-3.5-flash"]
+    : ["gemini-3.5-flash", "gemini-3.8-flash"];
+
+  const envPrimary = String(process.env.GEMINI_MODEL || "").trim();
+  const envFallback = String(process.env.GEMINI_FALLBACK_MODEL || "").trim();
+  const models = [envPrimary, envFallback, ...defaultModels].filter((v, i, a) => v && a.indexOf(v) === i);
+
+  const timeoutMs = isExam ? 22_000 : 14_000;
+  const maxOutputTokens = isExam ? 8192 : 2048;
 
   let lastError = null;
   for (const model of models) {
@@ -158,18 +170,18 @@ export default async function handler(req, res) {
         model,
         systemInstruction,
         contents,
-        timeoutMs: isExam ? 120_000 : 25_000,
-        exam: isExam
+        timeoutMs,
+        maxOutputTokens
       });
-      return res.status(200).json({ reply, answer: reply, subject, mode });
+      return res.status(200).json({ reply, answer: reply, subject, mode, model });
     } catch (err) {
+      console.error("ask.js model failed:", model, err.message);
       lastError = err;
-      console.error(model, err.message);
     }
   }
 
   return res.status(502).json({
     error: "تعذر الاتصال بالخادم حالياً، جرّب تاني بعد لحظة.",
-    detail: lastError ? String(lastError.message).slice(0, 120) : "unknown"
+    detail: lastError ? String(lastError.message).slice(0, 180) : "unknown"
   });
 }
