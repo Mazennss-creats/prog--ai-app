@@ -152,8 +152,8 @@ export default async function handler(req, res) {
 
   // Active Gemini 3 models (gemini-2.0-flash is shut down, gemini-2.5-flash is deprecated)
   const defaultModels = isExam || parsedImg
-    ? ["gemini-3.8-flash", "gemini-3.5-flash"]
-    : ["gemini-3.5-flash", "gemini-3.8-flash"];
+    ? ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    : ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"];
 
   const envPrimary = String(process.env.GEMINI_MODEL || "").trim();
   const envFallback = String(process.env.GEMINI_FALLBACK_MODEL || "").trim();
@@ -180,8 +180,11 @@ export default async function handler(req, res) {
     }
   }
 
+  const cleanDetail = lastError
+    ? String(lastError.message || "").replace(/key=[^&\s"']+/gi, "key=***").slice(0, 180)
+    : "unknown";
   return res.status(502).json({
-    error: "تعذر الاتصال بالخادم حالياً، جرّب تاني بعد لحظة.",
-    detail: lastError ? String(lastError.message).slice(0, 180) : "unknown"
+    error: `تعذر الاتصال بالخادم حالياً (${cleanDetail})`,
+    detail: cleanDetail
   });
 }
